@@ -100,9 +100,15 @@ div[data-testid="stHorizontalBlock"] > div {
 # Session State & Auth Helpers
 # ------------------------------------------------------------------
 def get_db() -> DatabaseManager:
-    if "db_manager" not in st.session_state:
-        st.session_state["db_manager"] = DatabaseManager()
-    return st.session_state["db_manager"]
+    db = st.session_state.get("db_manager")
+    if (
+        db is None
+        or not isinstance(db, DatabaseManager)
+        or not hasattr(db, "cleanup_student_paid_opportunities")
+    ):
+        db = DatabaseManager()
+        st.session_state["db_manager"] = db
+    return db
 
 
 def get_ai() -> CareerAIEngine:
