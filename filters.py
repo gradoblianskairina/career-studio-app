@@ -1,4 +1,4 @@
-"""Fast Pre-LLM filter and stipend extraction helpers (zero API cost)."""
+"""Fast Pre-LLM filter, student-paid program blocker, and stipend extraction helpers (zero API cost)."""
 
 from __future__ import annotations
 
@@ -28,9 +28,71 @@ _PHRASE_REJECT_MARKERS: list[str] = [
     "student startups",
 ]
 
+# Stop-phrases indicating the student/participant must pay to attend
+STUDENT_PAID_MARKERS: list[str] = [
+    "tuition fee",
+    "program fee",
+    "programme fee",
+    "participation fee",
+    "registration fee",
+    "course fee",
+    "self-funded",
+    "self funded",
+    "self-financed",
+    "self financed",
+    "fee-paying",
+    "fee paying",
+    "tuition-based",
+    "costs €",
+    "costs eur",
+    "fee: €",
+    "fee: eur",
+    "pay to participate",
+    "paid by participant",
+]
+
+# Phrases that negate a fee mention (e.g. "no tuition fee", "tuition fee waived")
+_FEE_NEGATION_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"\bno\s+(?:tuition|program|programme|participation|registration|course)\s+fee", re.IGNORECASE),
+    re.compile(r"\b(?:tuition|program|programme|participation|registration|course)\s+fee\s*(?:is\s*)?(?:waived|covered|free|€\s*0|0\s*€|0\s*eur)", re.IGNORECASE),
+    re.compile(r"\bfree\s+of\s+(?:charge|tuition)", re.IGNORECASE),
+    re.compile(r"\btuition[-\s]free\b", re.IGNORECASE),
+    re.compile(r"\btuition\s+waiver\b", re.IGNORECASE),
+]
+
+# Positive funding phrases required for commercial catalogs like Summer Schools in Europe
+FREE_OR_SCHOLARSHIP_MARKERS: tuple[str, ...] = (
+    "scholarship",
+    "fully funded",
+    "fully-funded",
+    "tuition waiver",
+    "free of charge",
+)
+
+
+def is_student_paid_program(title: str, raw_description: str = "") -> tuple[bool, str]:
+    """Return (is_student_paid, matched_marker) if program charges tuition/participation fees."""
+    blob = f"{title or ''} {raw_description or ''}"
+    cleaned = blob
+    for pat in _FEE_NEGATION_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+    cleaned_lower = cleaned.lower()
+
+    for marker in STUDENT_PAID_MARKERS:
+        if marker in cleaned_lower:
+            return True, marker
+
+    # Catch standalone "tuition" when no scholarship/waiver is present
+    if re.search(r"\btuition\b", cleaned_lower) and not any(
+        k in blob.lower() for k in ("fully funded", "fully-funded", "full scholarship", "tuition waiver")
+    ):
+        return True, "tuition"
+
+    return False, ""
+
 
 def pre_llm_filter(title: str, raw_description: str = "") -> tuple[bool, str]:
-    """Return (passed, reject_reason). Filters clearly irrelevant titles before calling Gemini."""
+    """Return (passed, reject_reason). Filters irrelevant or student-paid listings before Gemini."""
     title_clean = str(title or "").strip()
     title_lower = title_clean.lower()
 
@@ -42,7 +104,10 @@ def pre_llm_filter(title: str, raw_description: str = "") -> tuple[bool, str]:
         if phrase in title_lower:
             return False, f"pre_llm_title_reject:{phrase}"
 
-    # Also catch explicit non-individual phrases in the first 300 chars of description
+    paid_by_student, marker = is_student_paid_program(title_clean, str(raw_description or "")[:1200])
+    if paid_by_student:
+        return False, f"pre_llm_student_paid_reject:{marker}"
+
     desc_head = str(raw_description or "")[:300].lower()
     for phrase in ("for legal entities", "for ngos", "for organizations", "startup competition"):
         if phrase in desc_head:
@@ -58,10 +123,9 @@ def extract_stipend_eur(text: str) -> float:
         return 0.0
     lower = blob.lower()
 
-    if any(w in lower for w in ("unpaid", "неоплачуван", "voluntary without stipend", "no remuneration")):
+    if any(w in lower for w in ("unpaid", "неоплачуван", "voluntary without stipend", "no remuneration", "без виплат")):
         return 0.0
 
-    # Match amounts like €650, €1,200, 1200 EUR, 850€/міс, 900 eur
     matches = re.findall(
         r"(?:€|eur\s*)\s*(\d{2,5}(?:[.,]\d{1,3})?)|(\d{2,5}(?:[.,]\d{1,3})?)\s*(?:€|eur\b|євро)",
         lower,
@@ -77,7 +141,6 @@ def extract_stipend_eur(text: str) -> float:
             continue
 
     if amounts:
-        # Handle combined stipends like "€720/міс + €400"
         if "+" in blob and len(amounts) >= 2 and sum(amounts[:2]) <= 6000:
             return round(sum(amounts[:2]), 2)
         return round(max(amounts), 2)
@@ -97,3 +160,30 @@ def extract_stipend_eur(text: str) -> float:
         return 1000.0
 
     return 0.0
+
+
+def infer_funding_type(stipend_eur: float, is_paid_text: str = "") -> str:
+    """Infer funding_type ('paid', 'fully_funded', or 'free_unpaid')."""
+    low = str(is_paid_text or "").lower()
+    if any(
+        k in low
+        for k in (
+            "fully funded",
+            "fully-funded",
+            "повне фінансування",
+            "повне покриття",
+            "all expenses covered",
+            "full scholarship",
+            "full grant",
+        )
+    ):
+        return "fully_funded"
+    if stipend_eur > 0:
+        return "paid"
+    if any(w in low for w in ("unpaid", "неоплачуван", "без виплат", "не вказано", "платно для учасника")):
+        return "free_unpaid"
+    if re.search(r"\bpaid\b", low) or any(
+        k in low for k in ("так", "стипенд", "грант", "оплачуван", "stipend", "salary", "€", "eur")
+    ):
+        return "paid"
+    return "free_unpaid"

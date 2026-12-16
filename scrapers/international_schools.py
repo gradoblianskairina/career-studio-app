@@ -7,6 +7,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from config import MAX_NEW_PER_SOURCE
+from filters import FREE_OR_SCHOLARSHIP_MARKERS, is_student_paid_program
 from scrapers.base_scraper import BaseScraper, ScrapedOpportunity
 
 
@@ -93,6 +94,11 @@ class InternationalSchoolsScraper(BaseScraper):
                 seen.add(full_url)
                 card = link.find_parent(["article", "div", "li"])
                 snippet = card.get_text(" | ", strip=True) if card else title
+                check_text = f"{title} {snippet}".lower()
+                if not any(m in check_text for m in FREE_OR_SCHOLARSHIP_MARKERS):
+                    continue
+                if is_student_paid_program(title, snippet)[0]:
+                    continue
                 results.append(
                     ScrapedOpportunity(
                         url=full_url,
@@ -101,7 +107,7 @@ class InternationalSchoolsScraper(BaseScraper):
                         organization="Summer Schools in Europe",
                         opp_type="Семінар",
                         format_location="Очно ЄС / Erasmus+",
-                        is_paid="Уточнюється (можливі гранти)",
+                        is_paid="Стипендія / Повне фінансування (Scholarship)",
                         deadline="",
                         raw_description=snippet[:3000],
                     )

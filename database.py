@@ -23,7 +23,7 @@ from config import (
     get_gcp_service_account,
     get_secret,
 )
-from filters import extract_stipend_eur
+from filters import extract_stipend_eur, infer_funding_type, is_student_paid_program
 
 SHEET_SCHEMAS: dict[str, list[str]] = {
     "opportunities": [
@@ -44,6 +44,7 @@ SHEET_SCHEMAS: dict[str, list[str]] = {
         "created_at",
         "stipend_eur_monthly",
         "is_favorite",
+        "funding_type",
     ],
     "applications": [
         "id",
@@ -140,7 +141,8 @@ class SQLiteBackend:
                     status TEXT DEFAULT 'new',
                     created_at TEXT,
                     stipend_eur_monthly REAL DEFAULT 0,
-                    is_favorite TEXT DEFAULT 'FALSE'
+                    is_favorite TEXT DEFAULT 'FALSE',
+                    funding_type TEXT DEFAULT ''
                 )
                 """
             )
@@ -151,6 +153,8 @@ class SQLiteBackend:
                 conn.execute("ALTER TABLE opportunities ADD COLUMN stipend_eur_monthly REAL DEFAULT 0")
             if "is_favorite" not in opp_cols:
                 conn.execute("ALTER TABLE opportunities ADD COLUMN is_favorite TEXT DEFAULT 'FALSE'")
+            if "funding_type" not in opp_cols:
+                conn.execute("ALTER TABLE opportunities ADD COLUMN funding_type TEXT DEFAULT ''")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS applications (
@@ -255,6 +259,19 @@ class SQLiteBackend:
                 values,
             )
 
+    def delete_rows_by_key(
+        self, table: str, key_col: str, key_vals: list[str]
+    ) -> int:
+        if not key_vals:
+            return 0
+        placeholders = ", ".join(["?"] * len(key_vals))
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE {key_col} IN ({placeholders})",
+                list(key_vals),
+            )
+            return int(cur.rowcount or 0)
+
 
 class GoogleSheetsBackend:
     """Google Sheets backend using gspread + service account credentials."""
@@ -339,6 +356,26 @@ class GoogleSheetsBackend:
         ws.clear()
         ws.update(values=[headers, row_values], range_name="A1")
 
+    def delete_rows_by_key(
+        self, table: str, key_col: str, key_vals: list[str]
+    ) -> int:
+        if not key_vals:
+            return 0
+        ws = self.worksheets[table]
+        headers = SHEET_SCHEMAS[table]
+        key_idx = headers.index(key_col)
+        target_set = {str(v).strip() for v in key_vals}
+        values = ws.get_all_values()
+        rows_to_delete = [
+            row_num
+            for row_num, raw_row in enumerate(values[1:], start=2)
+            if (raw_row[key_idx].strip() if key_idx < len(raw_row) else "") in target_set
+        ]
+        # Delete from bottom to top so row numbers stay valid
+        for row_num in reversed(rows_to_delete):
+            ws.delete_rows(row_num)
+        return len(rows_to_delete)
+
 
 class DatabaseManager:
     """Unified high-level repository for all 5 tables/sheets."""
@@ -412,6 +449,13 @@ class DatabaseManager:
             if stipend_val <= 0:
                 stipend_val = extract_stipend_eur(str(r.get("is_paid") or ""))
             item["stipend_eur_monthly"] = stipend_val
+            raw_ft = str(r.get("funding_type") or "").strip().lower()
+            if raw_ft in ("paid", "fully_funded", "free_unpaid"):
+                item["funding_type"] = raw_ft
+            else:
+                item["funding_type"] = infer_funding_type(
+                    stipend_val, str(r.get("is_paid") or "")
+                )
             item["is_favorite"] = str(r.get("is_favorite") or "").strip().lower() in (
                 "true",
                 "1",
@@ -461,6 +505,13 @@ class DatabaseManager:
                 else extract_stipend_eur(str(data.get("is_paid") or ""))
             ),
             "is_favorite": "TRUE" if bool(data.get("is_favorite", False)) else "FALSE",
+            "funding_type": str(
+                data.get("funding_type")
+                or infer_funding_type(
+                    float(data.get("stipend_eur_monthly") or 0),
+                    str(data.get("is_paid") or ""),
+                )
+            ),
         }
         inserted = self.backend.insert_row("opportunities", record)
         if inserted:
@@ -481,6 +532,28 @@ class DatabaseManager:
         if ok:
             self._invalidate("opportunities")
         return ok
+
+    def cleanup_student_paid_opportunities(self) -> int:
+        """Remove existing opportunities that charge tuition/participation/program fees."""
+        all_opps = self.get_opportunities(include_ignored=True)
+        to_delete: list[str] = []
+        for opp in all_opps:
+            title = str(opp.get("title") or "")
+            desc_blob = " ".join(
+                [
+                    str(opp.get("is_paid") or ""),
+                    str(opp.get("ai_summary") or ""),
+                    str(opp.get("raw_description") or ""),
+                ]
+            )
+            if is_student_paid_program(title, desc_blob)[0]:
+                to_delete.append(str(opp["id"]))
+        if not to_delete:
+            return 0
+        removed = self.backend.delete_rows_by_key("opportunities", "id", to_delete)
+        if removed:
+            self._invalidate("opportunities")
+        return removed
 
     # ------------------------------------------------------------------
     # Applications

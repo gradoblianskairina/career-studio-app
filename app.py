@@ -87,7 +87,8 @@ CUSTOM_CSS = """
 .badge-score-low { background: #FEE2E2; color: #991B1B; }
 .badge-info { background: #EFF6FF; color: #1E40AF; }
 .badge-neutral { background: #F1F5F9; color: #334155; }
-.badge-paid { background: #ECFDF5; color: #047857; }
+.badge-paid { background: #DCFCE7; color: #166534; }
+.badge-funded { background: #DBEAFE; color: #1D4ED8; }
 div[data-testid="stHorizontalBlock"] > div {
     align-items: stretch;
 }
@@ -342,9 +343,26 @@ def render_sidebar(db: DatabaseManager, ai: CareerAIEngine) -> dict[str, Any]:
                 if rep.get("pre_filtered")
                 else ""
             )
-            st.success(
-                f"Знайдено нових: **{rep['total_collected']}**, збережено: **{rep['new_saved']}**{hidden_note}{prefilt_note}"
+            sp_note = (
+                f", відсіяно платних (AI): **{rep.get('student_paid_rejected', 0)}**"
+                if rep.get("student_paid_rejected")
+                else ""
             )
+            st.success(
+                f"Знайдено нових: **{rep['total_collected']}**, збережено: **{rep['new_saved']}**{hidden_note}{prefilt_note}{sp_note}"
+            )
+
+        if st.button(
+            "🧹 Очистити базу від платних для студента програм",
+            use_container_width=True,
+            help="Видаляє з аркуша opportunities існуючі записи зі згадкою tuition / program fee / participation fee / self-funded.",
+        ):
+            removed = db.cleanup_student_paid_opportunities()
+            if removed:
+                st.success(f"Видалено платних для студента програм: **{removed}**")
+                st.rerun()
+            else:
+                st.info("У базі не знайдено програм із платою зі сторони студента.")
 
         with st.expander("📜 Останні логи синхронізації", expanded=False):
             logs = db.get_sync_logs(limit=15)
@@ -501,12 +519,16 @@ def render_sidebar(db: DatabaseManager, ai: CareerAIEngine) -> dict[str, Any]:
                             "ai_score": res["ai_score"],
                             "ai_summary": res["ai_summary"],
                             "is_paid": res.get("is_paid", opp.get("is_paid", "")),
+                            "funding_type": res.get("funding_type", "free_unpaid"),
                             "stipend_eur_monthly": res.get("stipend_eur_monthly", 0.0),
                             "ai_requirements_json": res["ai_requirements_json"],
                         }
-                        if updated_settings["auto_hide_low_score"] and (
-                            res["ai_score"] < updated_settings["auto_hide_threshold"]
-                            or res["ai_score"] <= 1
+                        if res.get("is_paid_by_student") or (
+                            updated_settings["auto_hide_low_score"]
+                            and (
+                                res["ai_score"] < updated_settings["auto_hide_threshold"]
+                                or res["ai_score"] <= 1
+                            )
                         ):
                             updates["status"] = "ignored"
                         db.update_opportunity(opp["id"], updates)
@@ -536,17 +558,28 @@ def _score_badge_class(score: int) -> str:
 
 
 def _format_payment_badge(opp: dict[str, Any]) -> tuple[str, str]:
-    """Return (css_class, label) for payment / stipend badge."""
+    """Return (css_class, label) for funding_type & stipend badge."""
     stipend = float(opp.get("stipend_eur_monthly") or 0.0)
+    funding_type = str(opp.get("funding_type") or "").strip().lower()
     is_paid_txt = str(opp.get("is_paid") or "").strip()
     low = is_paid_txt.lower()
-    if any(k in low for k in ("fully funded", "fully-funded", "повне фінансування", "повне покриття")):
-        return "badge-paid", "🎓 Повне фінансування (Fully Funded)"
-    if stipend > 0:
-        return "badge-paid", f"💶 ~{int(round(stipend))} €/міс"
-    if any(k in low for k in ("так", "стипенд", "грант", "оплачуван", "paid")):
-        return "badge-paid", f"💶 {is_paid_txt}"
-    return "badge-neutral", "Неоплачувана / не вказано"
+
+    if funding_type == "fully_funded" or any(
+        k in low for k in ("fully funded", "fully-funded", "повне фінансування", "повне покриття")
+    ):
+        return "badge-funded", "🎓 Повне фінансування (Fully Funded)"
+
+    if funding_type == "paid" or stipend > 0:
+        if stipend > 0:
+            return "badge-paid", f"💶 Оплачувана (~{int(round(stipend))} €/міс)"
+        return "badge-paid", "💶 Оплачувана"
+
+    if not any(w in low for w in ("unpaid", "неоплачуван", "без виплат")) and any(
+        k in low for k in ("так", "стипенд", "грант", "оплачуван", "stipend", "salary")
+    ):
+        return "badge-paid", "💶 Оплачувана"
+
+    return "badge-neutral", "🆓 Безкоштовна участь (без виплат)"
 
 
 def render_discovery_feed(db: DatabaseManager, ai: CareerAIEngine, settings: dict[str, Any]) -> None:
@@ -581,7 +614,10 @@ def render_discovery_feed(db: DatabaseManager, ai: CareerAIEngine, settings: dic
     with f2:
         fmt_filter = st.multiselect("Формат / Локація", custom_formats, default=[])
     with f3:
-        paid_only = st.checkbox("Тільки оплачувані", value=False)
+        paid_or_funded_only = st.checkbox(
+            "Тільки оплачувані та Fully Funded (приховати безкоштовні без виплат)",
+            value=False,
+        )
     with f4:
         score_range = st.slider(
             "AI-рейтинг (діапазон збігу)",
@@ -630,12 +666,9 @@ def render_discovery_feed(db: DatabaseManager, ai: CareerAIEngine, settings: dic
             loc = str(opp.get("format_location") or "")
             if not any(f.lower() in loc.lower() for f in fmt_filter):
                 continue
-        if paid_only:
-            stipend_val = float(opp.get("stipend_eur_monthly") or 0.0)
-            paid_txt = str(opp.get("is_paid") or "").lower()
-            if stipend_val <= 0 and not any(
-                k in paid_txt for k in ("так", "стипенд", "грант", "€", "eur", "paid", "fully funded", "оплачуван")
-            ):
+        if paid_or_funded_only:
+            ft = str(opp.get("funding_type") or "free_unpaid")
+            if ft not in ("paid", "fully_funded"):
                 continue
         if not (score_range[0] <= score_val <= score_range[1]):
             continue
@@ -696,13 +729,18 @@ def render_discovery_feed(db: DatabaseManager, ai: CareerAIEngine, settings: dic
                     "raw_description": m_desc.strip(),
                 }
                 eval_res = ai.evaluate_opportunity(raw_opp, settings, idx=1, total=1)
-                raw_opp.update(eval_res)
-                added_id = db.add_opportunity(raw_opp)
-                if added_id:
-                    st.success("Можливість додана в стрічку!")
-                    st.rerun()
+                if eval_res.get("is_paid_by_student"):
+                    st.warning(
+                        f"Не додано: виявлено плату зі сторони студента ({eval_res.get('ai_summary', '')})."
+                    )
                 else:
-                    st.warning("Такий URL уже є в базі (захист від дублів).")
+                    raw_opp.update(eval_res)
+                    added_id = db.add_opportunity(raw_opp)
+                    if added_id:
+                        st.success("Можливість додана в стрічку!")
+                        st.rerun()
+                    else:
+                        st.warning("Такий URL уже є в базі (захист від дублів).")
 
     auto_note = (
         f" · Авто-приховано нижче {auto_hide_threshold}: **{auto_hidden_in_view}**"

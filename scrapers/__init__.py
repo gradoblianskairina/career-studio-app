@@ -111,6 +111,7 @@ def run_full_sync(
     total_to_eval = len(collected)
     saved_count = 0
     auto_hidden_count = 0
+    student_paid_rejected = 0
 
     for idx, item in enumerate(collected, start=1):
         opp_dict = asdict(item)
@@ -121,6 +122,10 @@ def run_full_sync(
             total=total_to_eval,
             progress_cb=progress_cb,
         )
+        if eval_res.get("is_paid_by_student"):
+            student_paid_rejected += 1
+            continue
+
         score = int(eval_res["ai_score"])
         initial_status = "new"
         if auto_hide_enabled and (score < auto_hide_threshold or score <= 1):
@@ -134,6 +139,7 @@ def run_full_sync(
                 "opp_type": eval_res["opp_type"],
                 "format_location": eval_res["format_location"],
                 "is_paid": eval_res["is_paid"],
+                "funding_type": eval_res.get("funding_type", "free_unpaid"),
                 "stipend_eur_monthly": eval_res.get("stipend_eur_monthly", 0.0),
                 "deadline": eval_res["deadline"] or opp_dict.get("deadline", ""),
                 "ai_requirements_json": eval_res["ai_requirements_json"],
@@ -149,6 +155,7 @@ def run_full_sync(
         "new_saved": saved_count,
         "auto_hidden": auto_hidden_count,
         "pre_filtered": pre_filtered_count,
+        "student_paid_rejected": student_paid_rejected,
         "total_collected": total_to_eval,
         "source_reports": source_reports,
     }

@@ -19,7 +19,7 @@ from config import (
     MODEL_LITE,
     get_secret,
 )
-from filters import extract_stipend_eur
+from filters import extract_stipend_eur, infer_funding_type, is_student_paid_program
 
 ProgressCallback = Callable[[int, int, str], None]
 StatusCallback = Callable[[str], None]
@@ -315,6 +315,10 @@ class CareerAIEngine:
     ) -> dict[str, Any]:
         """Evaluate and score an opportunity using gemini-3.5-flash-lite (or offline heuristic)."""
         hard_reason = _detect_hard_disqualification(opp)
+        paid_by_student, paid_marker = is_student_paid_program(
+            str(opp.get("title") or ""),
+            str(opp.get("raw_description") or ""),
+        )
         if not self.is_live:
             msg = (
                 f"Аналізую оголошення {idx} з {total} "
@@ -323,7 +327,12 @@ class CareerAIEngine:
             if progress_cb:
                 progress_cb(idx, total, msg)
             self.rate_limiter.record_call("lite")
-            return self._heuristic_evaluation(opp, search_settings, hard_reason=hard_reason)
+            return self._heuristic_evaluation(
+                opp,
+                search_settings,
+                hard_reason=hard_reason,
+                paid_by_student_reason=paid_marker if paid_by_student else None,
+            )
 
         custom_types = search_settings.get("opportunity_types") or [
             "Стажування",
@@ -343,6 +352,10 @@ class CareerAIEngine:
             "Ти — суворий кар'єрний аналітик для ІНДИВІДУАЛЬНОЇ студентки 2-го курсу бакалаврату в Литві "
             "(спеціальність: International Relations, Economics & Development). "
             "Оцінюй можливості чесно, лаконічно українською мовою та повертай виключно валідний JSON.\n\n"
+            "ПРАВИЛО ВІДСІЮВАННЯ ПЛАТНИХ ДЛЯ СТУДЕНТА ПРОГРАМ (КРИТИЧНО):\n"
+            "- Якщо програма вимагає від студента оплати за навчання, участь, реєстрацію або проживання за власний рахунок "
+            "(tuition fee / program fee / participation fee / self-funded / fee-paying), ОБОВ'ЯЗКОВО став "
+            '"is_paid_by_student": true та "ai_score": 0.\n\n'
             "ПРАВИЛА ЖОРСТКОГО ВІДСІВУ — АВТОМАТИЧНО СТАВ ai_score = 1 та is_irrelevant = true, ЯКЩО:\n"
             "1. Програма призначена ДЛЯ ОРГАНІЗАЦІЙ / НКО / ЮРИДИЧНИХ ОСІБ / УНІВЕРСИТЕТІВ, а не для індивідуального студента.\n"
             "2. Це конкурс, грант чи інкубатор для СФОРМОВАНИХ КОМАНД або СТУДЕНТСЬКИХ СТАРТАПІВ, а не індивідуальна подача.\n"
@@ -362,14 +375,16 @@ class CareerAIEngine:
             f"- Опис:\n{str(opp.get('raw_description', ''))[:3500]}\n\n"
             "Поверни JSON об'єкт із точними ключами:\n"
             "{\n"
+            '  "is_paid_by_student": true/false (true, якщо студент має платити tuition/program/participation fee або self-funded),\n'
             '  "is_irrelevant": true/false (true, якщо спрацювало будь-яке з 3 правил жорсткого відсіву),\n'
             '  "irrelevant_reason": "причина відсіву або порожній рядок",\n'
-            '  "ai_score": 1..100 (ОБОВ\'ЯЗКОВО 1, якщо is_irrelevant=true; 80+ якщо чудово підходить індивідуальному студенту 2-го курсу бакалаврату),\n'
-            '  "ai_summary": "2-3 речення українською: суть позиції і чому підходить/не підходить (починай з [НЕРЕЛЕВАНТНО], якщо ai_score=1)",\n'
+            '  "ai_score": 0..100 (0 якщо is_paid_by_student=true; 1 якщо is_irrelevant=true; 80+ якщо чудово підходить індивідуальному студенту 2-го курсу бакалаврату),\n'
+            '  "ai_summary": "2-3 речення українською: суть позиції і чому підходить/не підходить (починай з [НЕРЕЛЕВАНТНО], якщо ai_score<=1)",\n'
             f'  "opp_type": один із [{types_str}],\n'
             f'  "format_location": формат/локація (орієнтуйся на [{formats_str}] із можливим уточненням міста),\n'
-            '  "is_paid": "Так (...)" | "Повне фінансування (Fully Funded)" | "Стипендія / Грант (...)" | "Неоплачуване" | "Не вказано",\n'
-            '  "stipend_eur_monthly": число (орієнтовна щомісячна стипендія/зарплата в євро; 0 якщо неоплачуване або не вказано; 1000 якщо вказано Fully funded / повне покриття витрат без точної суми),\n'
+            '  "funding_type": "paid" | "fully_funded" | "free_unpaid" ("paid" = студенту платять зарплату/стипендію; "fully_funded" = безкоштовна участь + покриття перельоту/проживання; "free_unpaid" = безкоштовна участь/стажування без грошових виплат),\n'
+            '  "is_paid": "Так (...)" | "Повне фінансування (Fully Funded)" | "Безкоштовна участь (без виплат)" | "Платно для учасника",\n'
+            '  "stipend_eur_monthly": число (реальна місячна сума в євро для "paid"; 1000 для "fully_funded" якщо сума кишенькових не вказана; 0 для "free_unpaid" або is_paid_by_student),\n'
             '  "deadline": "YYYY-MM-DD або текст",\n'
             '  "ai_requirements_json": {\n'
             '    "who_they_seek": "кого шукають",\n'
@@ -389,10 +404,20 @@ class CareerAIEngine:
             )
             parsed = _extract_json_object(raw_text)
             if parsed:
-                return self._normalize_evaluation(parsed, opp, hard_reason=hard_reason)
+                return self._normalize_evaluation(
+                    parsed,
+                    opp,
+                    hard_reason=hard_reason,
+                    paid_by_student_reason=paid_marker if paid_by_student else None,
+                )
         except Exception:
             pass
-        return self._heuristic_evaluation(opp, search_settings, hard_reason=hard_reason)
+        return self._heuristic_evaluation(
+            opp,
+            search_settings,
+            hard_reason=hard_reason,
+            paid_by_student_reason=paid_marker if paid_by_student else None,
+        )
 
     def analyze_requirements_deep(
         self,
@@ -508,17 +533,38 @@ class CareerAIEngine:
         parsed: dict[str, Any],
         opp: dict[str, Any],
         hard_reason: str | None = None,
+        paid_by_student_reason: str | None = None,
     ) -> dict[str, Any]:
+        is_paid_by_student = bool(parsed.get("is_paid_by_student")) or bool(paid_by_student_reason)
         try:
-            score = max(1, min(100, int(parsed.get("ai_score", 60))))
+            score = max(0, min(100, int(parsed.get("ai_score", 60))))
         except (TypeError, ValueError):
             score = 60
         req = parsed.get("ai_requirements_json")
         if not isinstance(req, dict):
             req = {}
 
-        is_irrelevant = bool(parsed.get("is_irrelevant")) or bool(hard_reason) or score <= 1
+        is_irrelevant = bool(parsed.get("is_irrelevant")) or bool(hard_reason) or (score == 1)
         summary = str(parsed.get("ai_summary") or opp.get("ai_summary") or "").strip()
+
+        if is_paid_by_student or score == 0:
+            is_paid_by_student = True
+            score = 0
+            req["is_eligible_for_year"] = False
+            reason = paid_by_student_reason or "Програма вимагає оплати зі сторони учасника (self-funded / fee-paying)."
+            summary = f"[ПЛАТНО ДЛЯ СТУДЕНТА] {reason}".strip()
+            return {
+                "ai_score": 0,
+                "ai_summary": summary,
+                "opp_type": str(parsed.get("opp_type") or opp.get("opp_type") or "Семінар"),
+                "format_location": str(parsed.get("format_location") or opp.get("format_location") or "Онлайн"),
+                "is_paid": "Платно для учасника",
+                "funding_type": "free_unpaid",
+                "stipend_eur_monthly": 0.0,
+                "is_paid_by_student": True,
+                "deadline": str(parsed.get("deadline") or opp.get("deadline") or ""),
+                "ai_requirements_json": req,
+            }
 
         if is_irrelevant:
             score = 1
@@ -538,6 +584,17 @@ class CareerAIEngine:
                 f"{is_paid_str} {req.get('conditions', '')} {str(opp.get('raw_description', ''))[:600]}"
             )
 
+        raw_ft = str(parsed.get("funding_type") or "").strip().lower()
+        if raw_ft in ("paid", "fully_funded", "free_unpaid"):
+            funding_type = raw_ft
+        else:
+            funding_type = infer_funding_type(stipend_eur, f"{is_paid_str} {req.get('conditions', '')}")
+
+        if funding_type == "fully_funded" and stipend_eur <= 0:
+            stipend_eur = 1000.0
+        elif funding_type == "free_unpaid":
+            stipend_eur = 0.0
+
         return {
             "ai_score": score,
             "ai_summary": summary,
@@ -546,7 +603,9 @@ class CareerAIEngine:
                 parsed.get("format_location") or opp.get("format_location") or "Онлайн"
             ),
             "is_paid": is_paid_str,
+            "funding_type": funding_type,
             "stipend_eur_monthly": round(max(0.0, stipend_eur), 2),
+            "is_paid_by_student": False,
             "deadline": str(parsed.get("deadline") or opp.get("deadline") or ""),
             "ai_requirements_json": req,
         }
@@ -556,7 +615,30 @@ class CareerAIEngine:
         opp: dict[str, Any],
         search_settings: dict[str, Any],
         hard_reason: str | None = None,
+        paid_by_student_reason: str | None = None,
     ) -> dict[str, Any]:
+        if paid_by_student_reason is None:
+            is_sp, sp_marker = is_student_paid_program(
+                str(opp.get("title") or ""),
+                str(opp.get("raw_description") or ""),
+            )
+            if is_sp:
+                paid_by_student_reason = sp_marker
+
+        if paid_by_student_reason:
+            return {
+                "ai_score": 0,
+                "ai_summary": f"[ПЛАТНО ДЛЯ СТУДЕНТА] Виявлено вимогу оплати учасником ({paid_by_student_reason}).",
+                "opp_type": str(opp.get("opp_type") or "Семінар"),
+                "format_location": str(opp.get("format_location") or "Онлайн"),
+                "is_paid": "Платно для учасника",
+                "funding_type": "free_unpaid",
+                "stipend_eur_monthly": 0.0,
+                "is_paid_by_student": True,
+                "deadline": str(opp.get("deadline") or ""),
+                "ai_requirements_json": {"is_eligible_for_year": False},
+            }
+
         if hard_reason is None:
             hard_reason = _detect_hard_disqualification(opp)
 
@@ -633,13 +715,20 @@ class CareerAIEngine:
             )
 
         stipend_eur = extract_stipend_eur(f"{is_paid} {text_blob[:1200]}")
+        funding_type = infer_funding_type(stipend_eur, f"{is_paid} {text_blob[:600]}")
+        if funding_type == "fully_funded" and stipend_eur <= 0:
+            stipend_eur = 1000.0
+        elif funding_type == "free_unpaid":
+            stipend_eur = 0.0
         return {
             "ai_score": score,
             "ai_summary": summary,
             "opp_type": opp_type,
             "format_location": fmt,
             "is_paid": is_paid,
+            "funding_type": funding_type,
             "stipend_eur_monthly": stipend_eur,
+            "is_paid_by_student": False,
             "deadline": str(opp.get("deadline") or ""),
             "ai_requirements_json": reqs,
         }
