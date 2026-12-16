@@ -136,6 +136,8 @@ def init_session_state() -> None:
         st.session_state["expanded_opp_ids"] = set()
     if "last_sync_report" not in st.session_state:
         st.session_state["last_sync_report"] = None
+    if "last_cleanup_report" not in st.session_state:
+        st.session_state["last_cleanup_report"] = None
     if "feed_page" not in st.session_state:
         st.session_state["feed_page"] = 1
 
@@ -361,12 +363,23 @@ def render_sidebar(db: DatabaseManager, ai: CareerAIEngine) -> dict[str, Any]:
         if st.button(
             "🧹 Очистити базу від платних для студента програм",
             use_container_width=True,
-            help="Видаляє з аркуша opportunities існуючі записи зі згадкою tuition / program fee / participation fee / self-funded.",
+            help="Видаляє з аркуша opportunities існуючі записи зі згадкою Fee:, tuition, program/participation fee, self-funded або платні курси без підтвердженої стипендії.",
         ):
-            removed = db.cleanup_student_paid_opportunities()
-            if removed:
-                st.success(f"Видалено платних для студента програм: **{removed}**")
-                st.rerun()
+            removed_count, removed_titles = db.cleanup_student_paid_opportunities()
+            st.cache_data.clear()
+            st.session_state["last_cleanup_report"] = {
+                "count": removed_count,
+                "titles": removed_titles,
+            }
+            st.rerun()
+
+        if st.session_state.get("last_cleanup_report") is not None:
+            crep = st.session_state["last_cleanup_report"]
+            if crep["count"] > 0:
+                st.success(f"Видалено платних для студента програм: **{crep['count']}**")
+                with st.expander("Перелік видалених програм", expanded=True):
+                    for t in crep["titles"]:
+                        st.caption(f"• {t}")
             else:
                 st.info("У базі не знайдено програм із платою зі сторони студента.")
 

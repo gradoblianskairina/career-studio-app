@@ -80,7 +80,13 @@ def run_full_sync(
 
         for item in new_items:
             existing_urls.add(item.url)
-            passed, _reject_reason = pre_llm_filter(item.title, item.raw_description)
+            passed, _reject_reason = pre_llm_filter(
+                item.title,
+                item.raw_description,
+                url=item.url,
+                organization=item.organization,
+                source_name=item.source_name,
+            )
             if not passed:
                 pre_filtered_count += 1
                 continue

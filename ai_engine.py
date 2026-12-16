@@ -316,8 +316,11 @@ class CareerAIEngine:
         """Evaluate and score an opportunity using gemini-3.5-flash-lite (or offline heuristic)."""
         hard_reason = _detect_hard_disqualification(opp)
         paid_by_student, paid_marker = is_student_paid_program(
-            str(opp.get("title") or ""),
-            str(opp.get("raw_description") or ""),
+            title=str(opp.get("title") or ""),
+            raw_description=str(opp.get("raw_description") or ""),
+            url=str(opp.get("url") or ""),
+            organization=str(opp.get("organization") or ""),
+            source_name=str(opp.get("source_name") or ""),
         )
         if not self.is_live:
             msg = (

@@ -30,7 +30,8 @@ _PHRASE_REJECT_MARKERS: list[str] = [
 
 # Stop-phrases indicating the student/participant must pay to attend
 STUDENT_PAID_MARKERS: list[str] = [
-    "tuition fee",
+    "fee:",
+    "tuition",
     "program fee",
     "programme fee",
     "participation fee",
@@ -51,10 +52,11 @@ STUDENT_PAID_MARKERS: list[str] = [
     "paid by participant",
 ]
 
-# Phrases that negate a fee mention (e.g. "no tuition fee", "tuition fee waived")
+# Phrases that negate a fee mention (e.g. "no tuition fee", "tuition fee waived", "fee: 0")
 _FEE_NEGATION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bno\s+(?:tuition|program|programme|participation|registration|course)\s+fee", re.IGNORECASE),
     re.compile(r"\b(?:tuition|program|programme|participation|registration|course)\s+fee\s*(?:is\s*)?(?:waived|covered|free|€\s*0|0\s*€|0\s*eur)", re.IGNORECASE),
+    re.compile(r"\bfee\s*:\s*(?:€\s*)?0(?:\.0+)?\s*(?:€|eur|usd|\$)?\b", re.IGNORECASE),
     re.compile(r"\bfree\s+of\s+(?:charge|tuition)", re.IGNORECASE),
     re.compile(r"\btuition[-\s]free\b", re.IGNORECASE),
     re.compile(r"\btuition\s+waiver\b", re.IGNORECASE),
@@ -62,36 +64,117 @@ _FEE_NEGATION_PATTERNS: list[re.Pattern[str]] = [
 
 # Positive funding phrases required for commercial catalogs like Summer Schools in Europe
 FREE_OR_SCHOLARSHIP_MARKERS: tuple[str, ...] = (
-    "scholarship",
     "fully funded",
     "fully-funded",
+    "full scholarship",
     "tuition waiver",
     "free of charge",
 )
 
+_POSITIVE_COMPENSATION_WORDS: tuple[str, ...] = (
+    "stipend",
+    "salary",
+    "grant",
+    "allowance",
+    "award",
+    "remuneration",
+    "gross",
+    "net",
+    "hourly",
+    "per month",
+    "/month",
+    "/міс",
+    "стипенд",
+    "зарплат",
+    "грант",
+)
 
-def is_student_paid_program(title: str, raw_description: str = "") -> tuple[bool, str]:
+_FEE_AMOUNT_RE = re.compile(
+    r"\b(?:fee|cost|costs|tuition|price)\s*:?\s*(?:€|\$|eur|usd)?\s*([1-9]\d*(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+_CURRENCY_AMOUNT_RE = re.compile(
+    r"\b([1-9]\d{1,5}(?:[.,]\d+)?)\s*(?:eur|€|usd|\$)\b|(?:€|\$|eur|usd)\s*([1-9]\d{1,5}(?:[.,]\d+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def has_positive_fee_amount(text: str) -> tuple[bool, str]:
+    """Return (True, match_str) if text specifies a fee/cost > 0 (e.g. 'Fee: 2725 EUR')."""
+    cleaned = str(text or "")
+    for pat in _FEE_NEGATION_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+    m = _FEE_AMOUNT_RE.search(cleaned)
+    if m:
+        return True, m.group(0).strip()
+    return False, ""
+
+
+def is_student_paid_program(
+    title: str,
+    raw_description: str = "",
+    url: str = "",
+    organization: str = "",
+    source_name: str = "",
+    extra_text: str = "",
+) -> tuple[bool, str]:
     """Return (is_student_paid, matched_marker) if program charges tuition/participation fees."""
-    blob = f"{title or ''} {raw_description or ''}"
+    blob = " ".join(
+        part
+        for part in (title, raw_description, extra_text, organization, source_name)
+        if part
+    )
     cleaned = blob
     for pat in _FEE_NEGATION_PATTERNS:
         cleaned = pat.sub(" ", cleaned)
     cleaned_lower = cleaned.lower()
+    blob_lower = blob.lower()
+    url_lower = str(url or "").lower()
 
+    # 1. Explicit fee > 0 (e.g. "Fee: 2725 EUR", "Cost: 500 EUR")
+    has_fee, fee_match = has_positive_fee_amount(blob)
+    if has_fee:
+        return True, fee_match
+
+    # 2. Explicit stop substrings (fee:, tuition, program fee, self-funded, etc.)
     for marker in STUDENT_PAID_MARKERS:
+        if marker == "tuition" and any(
+            k in blob_lower for k in ("fully funded", "fully-funded", "full scholarship", "tuition waiver")
+        ):
+            continue
         if marker in cleaned_lower:
             return True, marker
 
-    # Catch standalone "tuition" when no scholarship/waiver is present
-    if re.search(r"\btuition\b", cleaned_lower) and not any(
-        k in blob.lower() for k in ("fully funded", "fully-funded", "full scholarship", "tuition waiver")
+    # 3. Any currency amount near text WITHOUT salary/stipend/grant/allowance/award words
+    if _CURRENCY_AMOUNT_RE.search(cleaned) and not any(
+        pos in blob_lower for pos in _POSITIVE_COMPENSATION_WORDS
     ):
-        return True, "tuition"
+        # Avoid flagging obvious internship descriptions if not a school/course unless fee/cost context exists
+        if any(
+            ctx in blob_lower
+            for ctx in ("summer school", "winter school", "course", "programme", "program", "university", "academy", "masaryk")
+        ):
+            return True, "currency_amount_without_stipend"
+
+    # 4. Domain / source rule for summerschoolsineurope.eu
+    is_summer_schools_catalog = (
+        "summerschoolsineurope.eu" in url_lower
+        or "summer schools in europe" in blob_lower
+    )
+    if is_summer_schools_catalog:
+        if not any(m in blob_lower for m in FREE_OR_SCHOLARSHIP_MARKERS):
+            return True, "summerschoolsineurope_without_confirmed_scholarship"
 
     return False, ""
 
 
-def pre_llm_filter(title: str, raw_description: str = "") -> tuple[bool, str]:
+def pre_llm_filter(
+    title: str,
+    raw_description: str = "",
+    url: str = "",
+    organization: str = "",
+    source_name: str = "",
+) -> tuple[bool, str]:
     """Return (passed, reject_reason). Filters irrelevant or student-paid listings before Gemini."""
     title_clean = str(title or "").strip()
     title_lower = title_clean.lower()
@@ -104,7 +187,13 @@ def pre_llm_filter(title: str, raw_description: str = "") -> tuple[bool, str]:
         if phrase in title_lower:
             return False, f"pre_llm_title_reject:{phrase}"
 
-    paid_by_student, marker = is_student_paid_program(title_clean, str(raw_description or "")[:1200])
+    paid_by_student, marker = is_student_paid_program(
+        title=title_clean,
+        raw_description=str(raw_description or "")[:1500],
+        url=url,
+        organization=organization,
+        source_name=source_name,
+    )
     if paid_by_student:
         return False, f"pre_llm_student_paid_reject:{marker}"
 

@@ -371,9 +371,22 @@ class GoogleSheetsBackend:
             for row_num, raw_row in enumerate(values[1:], start=2)
             if (raw_row[key_idx].strip() if key_idx < len(raw_row) else "") in target_set
         ]
-        # Delete from bottom to top so row numbers stay valid
-        for row_num in reversed(rows_to_delete):
-            ws.delete_rows(row_num)
+        if not rows_to_delete:
+            return 0
+        # For large batches, rewrite sheet atomically to avoid quota & row-shift issues;
+        # for small batches, delete strictly in reverse index order (bottom to top).
+        if len(rows_to_delete) > 5:
+            row_num_set = set(rows_to_delete)
+            kept_rows = [
+                (raw_row + [""] * (len(headers) - len(raw_row)))[: len(headers)]
+                for row_num, raw_row in enumerate(values[1:], start=2)
+                if row_num not in row_num_set
+            ]
+            ws.clear()
+            ws.update(values=[headers] + kept_rows, range_name="A1")
+        else:
+            for row_num in reversed(rows_to_delete):
+                ws.delete_rows(row_num)
         return len(rows_to_delete)
 
 
@@ -533,10 +546,12 @@ class DatabaseManager:
             self._invalidate("opportunities")
         return ok
 
-    def cleanup_student_paid_opportunities(self) -> int:
+    def cleanup_student_paid_opportunities(self) -> tuple[int, list[str]]:
         """Remove existing opportunities that charge tuition/participation/program fees."""
+        self._invalidate("opportunities")
         all_opps = self.get_opportunities(include_ignored=True)
-        to_delete: list[str] = []
+        to_delete_ids: list[str] = []
+        removed_titles: list[str] = []
         for opp in all_opps:
             title = str(opp.get("title") or "")
             desc_blob = " ".join(
@@ -544,16 +559,24 @@ class DatabaseManager:
                     str(opp.get("is_paid") or ""),
                     str(opp.get("ai_summary") or ""),
                     str(opp.get("raw_description") or ""),
+                    str(opp.get("ai_requirements_json") or ""),
                 ]
             )
-            if is_student_paid_program(title, desc_blob)[0]:
-                to_delete.append(str(opp["id"]))
-        if not to_delete:
-            return 0
-        removed = self.backend.delete_rows_by_key("opportunities", "id", to_delete)
-        if removed:
-            self._invalidate("opportunities")
-        return removed
+            is_paid_flag, _marker = is_student_paid_program(
+                title=title,
+                raw_description=desc_blob,
+                url=str(opp.get("url") or ""),
+                organization=str(opp.get("organization") or ""),
+                source_name=str(opp.get("source_name") or ""),
+            )
+            if is_paid_flag:
+                to_delete_ids.append(str(opp["id"]))
+                removed_titles.append(title or str(opp.get("url") or opp["id"]))
+        if not to_delete_ids:
+            return 0, []
+        removed = self.backend.delete_rows_by_key("opportunities", "id", to_delete_ids)
+        self._invalidate("opportunities")
+        return removed, removed_titles[:removed] if removed < len(removed_titles) else removed_titles
 
     # ------------------------------------------------------------------
     # Applications

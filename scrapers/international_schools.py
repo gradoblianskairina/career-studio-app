@@ -7,7 +7,11 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 from config import MAX_NEW_PER_SOURCE
-from filters import FREE_OR_SCHOLARSHIP_MARKERS, is_student_paid_program
+from filters import (
+    FREE_OR_SCHOLARSHIP_MARKERS,
+    has_positive_fee_amount,
+    is_student_paid_program,
+)
 from scrapers.base_scraper import BaseScraper, ScrapedOpportunity
 
 
@@ -94,11 +98,35 @@ class InternationalSchoolsScraper(BaseScraper):
                 seen.add(full_url)
                 card = link.find_parent(["article", "div", "li"])
                 snippet = card.get_text(" | ", strip=True) if card else title
-                check_text = f"{title} {snippet}".lower()
-                if not any(m in check_text for m in FREE_OR_SCHOLARSHIP_MARKERS):
+                if has_positive_fee_amount(f"{title} {snippet}")[0]:
                     continue
-                if is_student_paid_program(title, snippet)[0]:
+
+                # Заходимо на сторінку конкретного курсу, щоб перевірити блок Fee:
+                detail_text = ""
+                try:
+                    detail_resp = self.session.get(full_url, timeout=self.timeout)
+                    detail_resp.raise_for_status()
+                    detail_soup = BeautifulSoup(detail_resp.text, "lxml")
+                    detail_main = detail_soup.find("main") or detail_soup.find("article") or detail_soup.body
+                    detail_text = detail_main.get_text(" ", strip=True) if detail_main else ""
+                except Exception:
+                    # Якщо сторінку курсу не вдалося відкрити, не пропускаємо потенційно платний курс без доказів
                     continue
+
+                combined_text = f"{title} {snippet} {detail_text}"
+                if has_positive_fee_amount(combined_text)[0]:
+                    continue
+                if not any(m in combined_text.lower() for m in FREE_OR_SCHOLARSHIP_MARKERS):
+                    continue
+                if is_student_paid_program(
+                    title=title,
+                    raw_description=detail_text or snippet,
+                    url=full_url,
+                    organization="Summer Schools in Europe",
+                    source_name=self.source_name,
+                )[0]:
+                    continue
+
                 results.append(
                     ScrapedOpportunity(
                         url=full_url,
@@ -109,7 +137,7 @@ class InternationalSchoolsScraper(BaseScraper):
                         format_location="Очно ЄС / Erasmus+",
                         is_paid="Стипендія / Повне фінансування (Scholarship)",
                         deadline="",
-                        raw_description=snippet[:3000],
+                        raw_description=(detail_text or snippet)[:3500],
                     )
                 )
                 if len(results) >= limit:
